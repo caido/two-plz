@@ -128,12 +128,20 @@ impl Recv {
         } else {
             2
         };
+        // The connection window always starts at the protocol default: unlike
+        // the stream window it is not part of SETTINGS. A larger configured
+        // size is our target capacity, announced to the peer with a
+        // WINDOW_UPDATE on stream 0 as soon as the connection is polled.
+        let target_connection_window = config
+            .initial_connection_window_size
+            .map_or(DEFAULT_INITIAL_WINDOW_SIZE, |size| {
+                size.max(DEFAULT_INITIAL_WINDOW_SIZE)
+            });
         Recv {
             buffer: Buffer::new(),
-            flow: FlowControl::new(
-                config
-                    .initial_connection_window_size
-                    .unwrap_or(DEFAULT_INITIAL_WINDOW_SIZE),
+            flow: FlowControl::with_target(
+                DEFAULT_INITIAL_WINDOW_SIZE,
+                target_connection_window,
             ),
             init_stream_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             last_processed_id: StreamId::ZERO,
@@ -146,7 +154,8 @@ impl Recv {
             _is_push_enabled: false,
             is_extended_connect_protocol_enabled: false,
             refused: None,
-            check_connection_window_update: false,
+            check_connection_window_update: target_connection_window
+                > DEFAULT_INITIAL_WINDOW_SIZE,
             check_stream_window_update: None,
             max_recv_buf_limit: config.max_recv_buffer_size,
             streaming: false,

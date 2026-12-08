@@ -23,6 +23,17 @@ impl FlowControl {
         }
     }
 
+    /// Flow control whose window starts at `init_window_sz` (what the peer
+    /// knows) while our capacity is `target`. When `target` is larger, the
+    /// difference is announced with a WINDOW_UPDATE (see
+    /// [`Self::should_send_window_update`]).
+    pub fn with_target(init_window_sz: u32, target: u32) -> FlowControl {
+        FlowControl {
+            window: Window(init_window_sz as i32),
+            capacity: Window(target as i32),
+        }
+    }
+
     pub fn window_size(&self) -> WindowSize {
         self.window.as_size()
     }

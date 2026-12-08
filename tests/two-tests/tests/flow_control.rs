@@ -7,7 +7,6 @@ use tokio::sync::oneshot;
 // stream_close_by_data_frame_releases_capacity
 // stream_close_by_trailers_frame_releases_capacity
 // settings_lowered_capacity_returns_capacity_to_connection
-// client_increase_target_window_size
 // increase_target_window_size_after_using_some
 // decrease_target_window_size
 // client_update_initial_window_size
@@ -1012,4 +1011,145 @@ async fn too_many_window_update_resets_causes_go_away() {
     };
 
     join(client_fut, srv_fut).await;
+}
+
+/// Client handshake for a client configured with a connection window larger
+/// than the default: the WINDOW_UPDATE announcing it may arrive before or
+/// after the SETTINGS ACK.
+async fn assert_client_handshake_with_connection_window(
+    srv: &mut mock::Handle,
+    increment: u32,
+) -> frame::Settings {
+    srv.send_frame(frame::Settings::default())
+        .await;
+    srv.read_preface().await.unwrap();
+    let settings = match srv.recv_frame_raw().await {
+        frame::Frame::Settings(settings) => settings,
+        frame => panic!("expected SETTINGS, got {frame:?}"),
+    };
+    srv.send_frame(frame::Settings::ack())
+        .await;
+
+    let mut received_ack = false;
+    let mut received_update = false;
+    while !received_ack || !received_update {
+        match srv.recv_frame_raw().await {
+            frame::Frame::Settings(ack) if !received_ack => {
+                assert!(ack.is_ack());
+                received_ack = true;
+            }
+            frame::Frame::WindowUpdate(update) if !received_update => {
+                assert_eq!(update.stream_id(), StreamId::ZERO);
+                assert_eq!(update.size_increment(), increment);
+                received_update = true;
+            }
+            frame => panic!("unexpected handshake frame: {frame:?}"),
+        }
+    }
+    settings
+}
+
+#[tokio::test]
+async fn client_initial_connection_window_size_sends_window_update() {
+    support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let srv = async move {
+        let settings = assert_client_handshake_with_connection_window(
+            &mut srv,
+            (2 << 20) - 65_535,
+        )
+        .await;
+        assert_default_settings!(settings);
+    };
+
+    let client = async move {
+        let (conn, _client) = ClientBuilder::new()
+            .initial_connection_window_size(2 << 20)
+            .handshake(io)
+            .await
+            .unwrap();
+        conn.await.unwrap();
+    };
+    join(srv, client).await;
+}
+
+#[tokio::test]
+async fn client_initial_connection_window_size_receives_past_default() {
+    support::trace_init!();
+    let payload = vec![0u8; 16_384];
+    let (io, mut srv) = mock::new();
+
+    let client = async move {
+        let (mut conn, mut client) = ClientBuilder::new()
+            .initial_connection_window_size(1 << 20)
+            .initial_window_size(1 << 20)
+            .handshake(io)
+            .await
+            .unwrap();
+        let resp = client
+            .send_request(build_test_request())
+            .unwrap();
+        let resp = conn.drive(resp).await.unwrap();
+        // 5 * 16_384 is more than the default 65_535 connection window.
+        assert_eq!(resp.body_as_ref().unwrap().len(), 16_384 * 5);
+    };
+
+    let srv = async move {
+        let settings = assert_client_handshake_with_connection_window(
+            &mut srv,
+            (1 << 20) - 65_535,
+        )
+        .await;
+        assert_eq!(settings.initial_window_size(), Some(1 << 20));
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https", "http2.akamai.com", "/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(1).response(200))
+            .await;
+        for _ in 0..4 {
+            srv.send_frame(frames::data(1, &payload[..]))
+                .await;
+        }
+        srv.send_frame(frames::data(1, &payload[..]).eos())
+            .await;
+    };
+    join(srv, client).await;
+}
+
+#[tokio::test]
+async fn client_initial_connection_window_size_below_default_is_ignored() {
+    support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let client = async move {
+        let (mut conn, mut client) = ClientBuilder::new()
+            .initial_connection_window_size(1_000)
+            .handshake(io)
+            .await
+            .unwrap();
+        let resp = client
+            .send_request(build_test_request())
+            .unwrap();
+        let resp = conn.drive(resp).await.unwrap();
+        assert_eq!(resp.status(), &StatusCode::OK);
+    };
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        // No WINDOW_UPDATE: the request is the first frame after the handshake.
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https", "http2.akamai.com", "/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(1).response(200).eos())
+            .await;
+    };
+    join(srv, client).await;
 }
